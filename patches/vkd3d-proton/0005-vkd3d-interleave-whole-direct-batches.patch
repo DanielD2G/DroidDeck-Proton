@@ -7,20 +7,11 @@ The no_staggered_submit override and the existing activity timeout apply.
 No new wait holds the physical queue lock or anticipates a fence signal.
 Keep compute activity separate from CPU fence wait heuristics.
 
---- a/libs/vkd3d/vkd3d_private.h
-+++ b/libs/vkd3d/vkd3d_private.h
-@@ -3939,6 +3939,8 @@
-     uint64_t last_submission_timeline_value;
-     UINT64 last_submission_time_ns;
-     bool stagger_submissions;
-+    uint64_t prior_batch_timeline;
-+    uint64_t last_compute_batch_time_ns;
- 
-     struct vkd3d_fence_worker fence_worker;
-     struct vkd3d_private_store private_store;
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index 430fe2a..2693278 100644
 --- a/libs/vkd3d/command.c
 +++ b/libs/vkd3d/command.c
-@@ -25565,7 +25565,7 @@
+@@ -25588,7 +25588,7 @@ static VkResult d3d12_command_queue_submit_split_locked(struct d3d12_device *dev
  	return VK_SUCCESS;
  }
  
@@ -29,7 +20,7 @@ Keep compute activity separate from CPU fence wait heuristics.
  {
      const struct vkd3d_vk_device_procs *vk_procs = &command_queue->device->vk_procs;
      VkSemaphoreWaitInfo wait_info;
-@@ -25575,10 +25575,50 @@
+@@ -25598,12 +25598,52 @@ static void d3d12_command_queue_wait_staggered_submission(struct d3d12_command_q
      wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
      wait_info.semaphoreCount = 1;
      wait_info.pSemaphores = &command_queue->vkd3d_queue->submission_timeline;
@@ -38,8 +29,8 @@ Keep compute activity separate from CPU fence wait heuristics.
  
      if ((vr = VK_CALL(vkWaitSemaphores(command_queue->device->vk_device, &wait_info, UINT64_MAX))))
          ERR("Failed to wait for semaphore, vr %d.\n", vr);
-+}
-+
+ }
+ 
 +static bool d3d12_command_queue_has_active_compute_peer(struct d3d12_command_queue *command_queue)
 +{
 +    struct vkd3d_queue *queue = command_queue->vkd3d_queue;
@@ -78,10 +69,12 @@ Keep compute activity separate from CPU fence wait heuristics.
 +    }
 +    pthread_mutex_unlock(&queue->command_queue_mutex);
 +    return active;
- }
- 
++}
++
  static bool d3d12_command_queue_needs_staggered_submissions(struct d3d12_command_queue *command_queue)
-@@ -25591,9 +25631,8 @@
+ {
+     uint64_t current_time_ns, queue_submit_time_ns;
+@@ -25614,9 +25654,8 @@ static bool d3d12_command_queue_needs_staggered_submissions(struct d3d12_command
      if (VKD3D_CONFIG_FLAG_IS_SET(NO_STAGGERED_SUBMIT))
          return false;
  
@@ -92,23 +85,31 @@ Keep compute activity separate from CPU fence wait heuristics.
  
      pthread_mutex_lock(&command_queue->vkd3d_queue->command_queue_mutex);
  
-@@ -25645,6 +25684,15 @@
- unlock:
-     pthread_mutex_unlock(&command_queue->vkd3d_queue->command_queue_mutex);
+@@ -25670,6 +25709,23 @@ unlock:
      return ret;
-+}
-+
-+static void d3d12_command_queue_interleave_batches(struct d3d12_command_queue *queue, bool active)
-+{
-+    /* Keep suspended render passes within one submit. Wait only on an older, published
-+     * batch before acquiring the shared queue, leaving one batch for the GPU. */
-+    if (active && queue->prior_batch_timeline)
-+        d3d12_command_queue_wait_staggered_submission(queue, queue->prior_batch_timeline);
-+    queue->prior_batch_timeline = active ? queue->last_submission_timeline_value : 0;
  }
  
++static void d3d12_command_queue_interleave_batches(struct d3d12_command_queue *queue, bool active)
++{
++    uint64_t value = queue->prior_batch_timeline;
++
++    if (active && value)
++    {
++        /* A single COMPUTE immediately after DIRECT already keeps the GPU fed.
++         * Let its peer submit again while waiting on the published DIRECT signal. */
++        if (queue->last_submission_timeline_value > value &&
++                vkd3d_atomic_uint64_load_explicit(&queue->vkd3d_queue->last_compute_timeline,
++                        vkd3d_memory_order_relaxed) == queue->last_submission_timeline_value + 1)
++            value = queue->last_submission_timeline_value;
++        d3d12_command_queue_wait_staggered_submission(queue, value);
++    }
++    queue->prior_batch_timeline = active ? queue->last_submission_timeline_value : 0;
++}
++
  static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queue,
-@@ -25679,6 +25727,11 @@
+         const struct d3d12_command_queue_submission_execute *exec,
+         VkCommandBufferSubmitInfo *transition_cmd,
+@@ -25702,6 +25758,11 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
            command_queue, exec->cmd_count, exec->cmd);
  
      stagger_submissions = d3d12_command_queue_needs_staggered_submissions(command_queue);
@@ -120,7 +121,19 @@ Keep compute activity separate from CPU fence wait heuristics.
  
      if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
      {
-@@ -25925,7 +25978,7 @@
+@@ -25932,6 +25993,11 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+         if (vr != VK_SUCCESS)
+             break;
+ 
++        if (!fallback && command_queue->desc.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE &&
++                command_queue->device->workarounds.tiler_suspend_resume)
++            vkd3d_atomic_uint64_store_explicit(&vkd3d_queue->last_compute_timeline,
++                    signal_semaphore_infos[0].value, vkd3d_memory_order_relaxed);
++
+         /* If serializing binary semaphore is not used, the serializing command buffer is always executed on the expected
+          * queue at the end. If it is used, the last fallback queue submission signals the binary semaphore,
+          * so it will serialize with next queue submission that is on the proper queue. */
+@@ -25948,7 +26014,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
              /* Wait for previous submission from the current virtual queue to complete.
               * This essentially allows one command buffer in flight in order to reduce
               * GPU idle time, as well as delays when processing pending signals. */
@@ -129,7 +142,7 @@ Keep compute activity separate from CPU fence wait heuristics.
  
              if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
              {
-@@ -26713,6 +26766,8 @@
+@@ -26736,6 +26802,8 @@ static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,
      queue->submissions_size = 0;
      queue->drain_count = 0;
      queue->queue_drain_count = 0;
@@ -138,3 +151,24 @@ Keep compute activity separate from CPU fence wait heuristics.
  
      if ((rc = pthread_mutex_init(&queue->queue_lock, NULL)) < 0)
      {
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index e63dc7b..b3d7dea 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -3734,6 +3734,7 @@ struct vkd3d_queue
+     VkCommandBuffer barrier_command_buffer;
+     VkSemaphore submission_timeline;
+     uint64_t submission_timeline_count;
++    uint64_t last_compute_timeline;
+ 
+     uint32_t vk_family_index;
+     uint32_t vk_queue_index;
+@@ -3939,6 +3940,8 @@ struct d3d12_command_queue
+     uint64_t last_submission_timeline_value;
+     UINT64 last_submission_time_ns;
+     bool stagger_submissions;
++    uint64_t prior_batch_timeline;
++    uint64_t last_compute_batch_time_ns;
+ 
+     struct vkd3d_fence_worker fence_worker;
+     struct vkd3d_private_store private_store;
